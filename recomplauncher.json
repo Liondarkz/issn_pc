@@ -16,22 +16,13 @@
     {
       "id": "main",
       "format": "ini",
-      "file": [
-        { "path": "{local}/issn/issn.ini", "if": "{local}/issn/issn.ini" },
-        { "path": "{install}/issn.ini" }
-      ]
+      "file": [{ "path": "{data}/issn.ini" }]
     }
   ],
-  "saves": ["{install}/user/savedata", "{local}/issn/user/savedata"],
+  "saves": ["{data}/user/savedata"],
   "folders": {
-    "saves": [
-      { "path": "{local}/issn/user/savedata", "if": "{local}/issn/user/savedata" },
-      { "path": "{install}/user/savedata" }
-    ],
-    "logs": [
-      { "path": "{local}/issn/user", "if": "{local}/issn/user" },
-      { "path": "{install}/user" }
-    ]
+    "saves": [{ "path": "{data}/user/savedata" }],
+    "logs": [{ "path": "{data}/user" }]
   },
   "settings": [
     {
