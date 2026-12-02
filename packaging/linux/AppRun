@@ -7,7 +7,8 @@ here=$(dirname -- "$(readlink -f -- "$0")")
 share=$here/usr/share/issn
 
 export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-export ISSN_DATA_DIR=${ISSN_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/issn}
+# RecompLauncher passes its data folder (RECOMPLAUNCHER_DATA); an ISSN_DATA_DIR set by hand wins.
+export ISSN_DATA_DIR=${ISSN_DATA_DIR:-${RECOMPLAUNCHER_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/issn}}
 mkdir -p "$ISSN_DATA_DIR"
 
 cd -- "$share"
