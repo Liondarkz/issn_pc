@@ -2237,11 +2237,11 @@ class Launcher:
                                                                    pady=(self.px(8), 0))
             buttons = tk.Frame(box, bg=CARD)
             buttons.grid(row=3, column=1, sticky='w', pady=(self.px(10), 0))
-            if index == 0 and newer and release['zip'] and WINDOWS:
+            if index == 0 and newer and release['zip'] and WINDOWS and not recomplauncher():
                 ttk.Button(buttons, text=_('Update', 'Обновить'), style='Card.Accent.TButton',
                            command=lambda r=release: self.install_update(r['version'], r['zip'], r['page'])).pack(
                     side='left', padx=(0, 6))
-            elif not newer and not same and release['zip'] and WINDOWS:  # issn 11-12: go back to it
+            elif not newer and not same and release['zip'] and WINDOWS and not recomplauncher():  # issn 11-12: go back to it
                 ttk.Button(buttons, text=_('Go back to this version'), style='Card.TButton',
                            command=lambda r=release: self.install_update(r['version'], r['zip'], r['page'],
                                                                          older=True)).pack(side='left', padx=(0, 6))
@@ -4326,9 +4326,10 @@ class Launcher:
         tk.Frame(box, bg=NEON, width=self.px(4)).pack(side='left', fill='y')
         self.update_label = tk.Label(box, text=text, bg=CARD, fg=TEXT, font=(UI_FONT, 10, 'bold'), justify='left')
         self.update_label.pack(side='left', padx=self.px(14), pady=self.px(8))
-        self.update_button = ttk.Button(box, text=_('Update', 'Обновить'), style='Card.Accent.TButton',
-                                        command=lambda: self.install_update(version, url, page))
-        self.update_button.pack(side='right', padx=(0, self.px(14)), pady=self.px(6))
+        if not recomplauncher():  # RecompLauncher installs it
+            self.update_button = ttk.Button(box, text=_('Update', 'Обновить'), style='Card.Accent.TButton',
+                                            command=lambda: self.install_update(version, url, page))
+            self.update_button.pack(side='right', padx=(0, self.px(14)), pady=self.px(6))
         ttk.Button(box, text=_("What's new", 'Что нового'), style='Card.TButton', command=lambda: self.show('news')).pack(
             side='right', padx=(0, self.px(8)), pady=self.px(6))
         box.pack(fill='x')
