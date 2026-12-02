@@ -46,6 +46,10 @@ import steam_shortcut  # noqa: E402  (scripts/)
 import trophies  # noqa: E402  (scripts/)
 from patches import game_profile, game_sfo  # noqa: E402  (scripts/)
 from prepare import load_sfo  # noqa: E402  (scripts/)
+# issn 12-03: started by RecompLauncher, saves, issn.ini, logs and caches go in its data folder
+# (RECOMPLAUNCHER_DATA), for run.py too; an ISSN_DATA_DIR set by hand still wins.
+if os.environ.get('RECOMPLAUNCHER_DATA') and not os.environ.get('ISSN_DATA_DIR'):
+    os.environ['ISSN_DATA_DIR'] = os.environ['RECOMPLAUNCHER_DATA']
 DATA_DIR = Path(os.environ.get('ISSN_DATA_DIR', PORT_DIR))
 CONFIG_DIR = (Path(os.environ.get('APPDATA', Path.home())) if WINDOWS else
               Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')) / 'issn-launcher'
