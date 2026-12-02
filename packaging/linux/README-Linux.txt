@@ -48,6 +48,9 @@ Controls
 Data
 - Saves, shader cache, the log and generated files: ~/.local/share/issn (ISSN_DATA_DIR moves it).
 - Launcher options: ~/.config/issn-launcher.
+- Started from RecompLauncher, the saves, shader cache, log, issn.ini and generated files are in
+  its data folder for the game (recompdata in the game's folder) instead. Saves made there before
+  are left in ~/.local/share/issn: copy user/savedata into recompdata/user once by hand.
 
 Reporting problems
 - Send ~/.local/share/issn/user/last_run.log with your distribution, graphics card and driver
