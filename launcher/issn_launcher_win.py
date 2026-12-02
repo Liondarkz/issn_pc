@@ -53,6 +53,10 @@ if os.environ.get('RECOMPLAUNCHER_DATA') and not os.environ.get('ISSN_DATA_DIR')
 DATA_DIR = Path(os.environ.get('ISSN_DATA_DIR', PORT_DIR))
 CONFIG_DIR = (Path(os.environ.get('APPDATA', Path.home())) if WINDOWS else
               Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')) / 'issn-launcher'
+# issn 12-03: the launcher window's own files (settings.json, fonts, web view) go there too under
+# RecompLauncher, which opens the window with Skip Easy Setup: its settings start fresh there.
+if os.environ.get('RECOMPLAUNCHER_DATA'):
+    CONFIG_DIR = DATA_DIR
 CONFIG_FILE = CONFIG_DIR / 'settings.json'
 MOD_PRESETS = DATA_DIR / 'mods_presets.json'
 APP_NAME = 'inFAMOUS Second Son'
