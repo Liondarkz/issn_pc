@@ -72,6 +72,14 @@ RELEASES_PAGE = f'https://github.com/{RELEASES_REPO}/releases'
 # The What's new page: the latest releases and their notes (the GitHub release text).
 RELEASES_LIST = f'https://api.github.com/repos/{RELEASES_REPO}/releases?per_page=8'
 UPDATES = bool(RELEASES_API)
+
+
+def recomplauncher():
+    """Started by RecompLauncher (RECOMPLAUNCHER=1), which installs every release itself: this
+    launcher then never checks on open and never installs one (the release page still opens)."""
+    return os.environ.get('RECOMPLAUNCHER') == '1'
+
+
 # issn: who makes the port and where to follow it (Advanced > About, and the Home page's corner).
 # AUTHOR_LINKS: (label, url); the social networks are added as the author gives them.
 # SUPPORT_LINKS: donation pages; the 'Support the project' row shows only when one is set.
@@ -1817,7 +1825,7 @@ class Launcher:
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(100, self.drain_output)
         root.after(500, self.watch_changes)
-        if WINDOWS and UPDATES and self.app.get('check_updates', True):
+        if WINDOWS and UPDATES and self.app.get('check_updates', True) and not recomplauncher():
             threading.Thread(target=self.check_update, daemon=True).start()
 
     def meta_dir(self):
@@ -4330,7 +4338,7 @@ class Launcher:
         if self.process:
             self.messagebox.showinfo(APP_NAME, _('Close the game before updating.', 'Закройте игру перед обновлением.'))
             return
-        if not FROZEN or not url:  # a source tree updates with git
+        if not FROZEN or not url or recomplauncher():  # a source tree updates with git
             open_url(page)
             return
         question = (downgrade_question(version) if older else _(

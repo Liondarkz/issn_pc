@@ -1240,7 +1240,7 @@ class Api:
         _ = L._
         if self._process is not None:
             return {'alert': _('Close the game before updating.')}
-        if not L.FROZEN or not url:  # a source tree updates with git
+        if not L.FROZEN or not url or L.recomplauncher():  # a source tree updates with git
             L.open_url(page)
             return {}
         if 'update' in self._jobs:
