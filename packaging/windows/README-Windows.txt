@@ -360,7 +360,8 @@ Data
 - Generated files (prepared game image, patches): out\.
 - Started from RecompLauncher, user\, issn.ini and out\ are in its data folder for the game
   (recompdata in the game's folder) instead. Saves made there before are left next to
-  inFAMOUS Second Son.exe: copy user\savedata into recompdata\user once by hand.
+  inFAMOUS Second Son.exe: copy user\savedata into recompdata\user once by hand. The
+  launcher options (settings.json) are there too, and start fresh.
 - The game process is bin\issn-probe.exe (for RTSS, Afterburner or ReShade with Vulkan).
 
 Reporting problems
