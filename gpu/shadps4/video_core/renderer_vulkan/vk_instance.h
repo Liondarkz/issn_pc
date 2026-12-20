@@ -507,6 +507,11 @@ public:
         return supports_memory_budget;
     }
 
+    /// issn: returns whether VK_EXT_memory_priority is enabled on the device.
+    bool IsMemoryPrioritySupported() const {
+        return pageable_device_local_memory;
+    }
+
     /// SHADPS4_NATIVE_BINDLESS=1 and the device has the descriptor-indexing features the global
     /// sampled-image / sampler arrays need (enabled at device creation; sec. 12).
     bool IsBindlessSupported() const {
@@ -646,6 +651,7 @@ private:
     bool image_2d_view_of_3d{};
     bool image_view_min_lod{};
     bool supports_memory_budget{};
+    bool pageable_device_local_memory{}; ///< ISSN_PAGEABLE_VRAM (default on) and both extensions
     bool device_fault{}; ///< SHADPS4_DEVICE_FAULT=1 and VK_EXT_device_fault enabled
     bool addr_bind_report{}; ///< SHADPS4_ADDR_BIND_REPORT=1 and the extension enabled
     bool supports_block_texel_view{};

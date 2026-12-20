@@ -106,6 +106,8 @@ void UniqueBuffer::Create(const vk::BufferCreateInfo& buffer_ci, MemoryUsage usa
     const bool with_bda = bool(buffer_ci.usage & vk::BufferUsageFlagBits::eShaderDeviceAddress);
     const VmaAllocationCreateFlags bda_flag =
         with_bda ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+    // issn: demote host-visible/staging buffers before device-local buffers under pageable VRAM.
+    const float priority = usage == MemoryUsage::DeviceLocal ? 0.75f : 0.25f;
     VmaAllocationCreateInfo alloc_ci = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | bda_flag | MemoryUsageVmaFlags(usage),
         .usage = MemoryUsageVma(usage),
@@ -113,6 +115,7 @@ void UniqueBuffer::Create(const vk::BufferCreateInfo& buffer_ci, MemoryUsage usa
         .preferredFlags = MemoryUsagePreferredVmaFlags(usage),
         .pool = VK_NULL_HANDLE,
         .pUserData = nullptr,
+        .priority = priority,
     };
 
     const VkBufferCreateInfo buffer_ci_unsafe = static_cast<VkBufferCreateInfo>(buffer_ci);

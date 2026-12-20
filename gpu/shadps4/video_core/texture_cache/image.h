@@ -13,6 +13,7 @@
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 
+#include <atomic>
 #include <deque>
 #include <optional>
 #include <source_location>
@@ -51,18 +52,29 @@ struct UniqueImage {
     UniqueImage& operator=(const UniqueImage&) = delete;
 
     UniqueImage(UniqueImage&& other)
-        : allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
+        : device{std::exchange(other.device, vk::Device{})},
+          allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
           allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
-          image{std::exchange(other.image, VK_NULL_HANDLE)}, image_ci{std::move(other.image_ci)} {}
+          image{std::exchange(other.image, VK_NULL_HANDLE)},
+          memory{std::exchange(other.memory, VK_NULL_HANDLE)},
+          base_priority{other.base_priority},
+          demoted{other.demoted.exchange(false, std::memory_order_relaxed)},
+          image_ci{std::move(other.image_ci)} {}
     UniqueImage& operator=(UniqueImage&& other) {
+        device = std::exchange(other.device, vk::Device{});
         image = std::exchange(other.image, VK_NULL_HANDLE);
         allocator = std::exchange(other.allocator, VK_NULL_HANDLE);
         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
+        memory = std::exchange(other.memory, VK_NULL_HANDLE);
+        base_priority = other.base_priority;
+        demoted.store(other.demoted.exchange(false, std::memory_order_relaxed),
+                      std::memory_order_relaxed);
         image_ci = std::move(other.image_ci);
         return *this;
     }
 
-    void Create(const vk::ImageCreateInfo& image_ci);
+    void Create(const vk::ImageCreateInfo& image_ci, bool memory_priority = false,
+                float priority = 1.0f);
 
     void Destroy();
 
@@ -79,6 +91,10 @@ public:
     VmaAllocator allocator{};
     VmaAllocation allocation{};
     vk::Image image{};
+    // issn: dedicated VkDeviceMemory (null if sub-allocated) so GC can demote/restore priority.
+    VkDeviceMemory memory{VK_NULL_HANDLE};
+    float base_priority{0.5f};
+    std::atomic<bool> demoted{false};
     vk::ImageCreateInfo image_ci{};
 };
 

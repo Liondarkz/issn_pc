@@ -758,15 +758,23 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
     const s64 device_local_memory = static_cast<s64>(instance.GetTotalMemoryBudget());
     const s64 min_spacing_expected = device_local_memory - 1_GB;
     const s64 min_spacing_critical = device_local_memory - 512_MB;
-    const s64 mem_threshold = std::min<s64>(device_local_memory, TARGET_GC_THRESHOLD);
-    const s64 min_vacancy_expected = (6 * mem_threshold) / 10;
-    const s64 min_vacancy_critical = (2 * mem_threshold) / 10;
-    trigger_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
-                      DEFAULT_TRIGGER_GC_MEMORY));
-    critical_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
-                      DEFAULT_CRITICAL_GC_MEMORY));
+    if (device_local_memory <= TARGET_GC_THRESHOLD) {
+        // issn: on <= 8 GB cards keep buffers in VRAM closer to budget instead of evicting at 40%.
+        trigger_gc_memory =
+            static_cast<u64>(std::max<s64>(min_spacing_expected, DEFAULT_TRIGGER_GC_MEMORY));
+        critical_gc_memory =
+            static_cast<u64>(std::max<s64>(min_spacing_critical, DEFAULT_CRITICAL_GC_MEMORY));
+    } else {
+        const s64 mem_threshold = TARGET_GC_THRESHOLD;
+        const s64 min_vacancy_expected = (6 * mem_threshold) / 10;
+        const s64 min_vacancy_critical = (2 * mem_threshold) / 10;
+        trigger_gc_memory = static_cast<u64>(std::max<u64>(
+            std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
+            DEFAULT_TRIGGER_GC_MEMORY));
+        critical_gc_memory = static_cast<u64>(std::max<u64>(
+            std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
+            DEFAULT_CRITICAL_GC_MEMORY));
+    }
 }
 
 BufferCache::~BufferCache() {

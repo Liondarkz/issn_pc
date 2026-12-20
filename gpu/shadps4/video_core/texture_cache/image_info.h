@@ -33,6 +33,8 @@ struct ImageProperties {
     u32 is_block : 1;
     u32 is_depth : 1;
     u32 has_stencil : 1;
+    // issn: separates real color/display targets from sampled textures for VRAM priority.
+    u32 is_render_target : 1;
 };
 
 struct ImageInfo {

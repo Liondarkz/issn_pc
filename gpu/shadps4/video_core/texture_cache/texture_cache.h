@@ -662,6 +662,9 @@ private:
     u64 trigger_gc_memory = 0;
     u64 pressure_gc_memory = 0;
     u64 critical_gc_memory = 0;
+    // issn: enables tiered live-budget GC and priority demotion on <= 8 GB cards.
+    bool small_card = false;
+    std::atomic<u32> demoted_images{0};
     u64 total_used_samplers = 0;
     u64 trigger_gc_samplers = 0;
     u64 pressure_gc_samplers = 0;
