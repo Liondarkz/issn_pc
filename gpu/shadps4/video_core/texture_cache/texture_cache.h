@@ -503,8 +503,19 @@ private:
         }
     }
 
-    /// Copies image memory back to CPU.
-    void DownloadImageMemory(ImageId image_id, bool sync = false);
+    struct BatchedDownload {
+        VAddr device_addr;
+        u8* data;
+        u32 size;
+    };
+
+    /// Waits for the GPU once and writes every recorded download back to guest memory.
+    void FinishDownloads(std::vector<BatchedDownload>& batch);
+
+    /// Copies image memory back to CPU. With batch, only records the copy and appends what to
+    /// write back once the caller has waited for the GPU.
+    void DownloadImageMemory(ImageId image_id, bool sync = false,
+                             std::vector<BatchedDownload>* batch = nullptr);
 
 
     /// Thread function for copying downloaded images out to CPU memory.

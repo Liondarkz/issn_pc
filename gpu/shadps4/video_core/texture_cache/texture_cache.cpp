@@ -185,13 +185,37 @@ void TextureCache::ProcessDownloadImages() {
                      u32(sample.info.props.is_block), u32(sample.info.pixel_format));
         }
     }
+    // issn: upstream #5571: record every download, then wait for the GPU once for all of them
+    // instead of a scheduler.Finish() per image.
+    if (download_images.empty()) {
+        return;
+    }
+    std::vector<BatchedDownload> batch;
+    batch.reserve(download_images.size());
     for (const ImageId image_id : download_images) {
-        DownloadImageMemory(image_id, true);
+        DownloadImageMemory(image_id, true, &batch);
     }
     download_images.clear();
+    FinishDownloads(batch);
 }
 
-void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
+void TextureCache::FinishDownloads(std::vector<BatchedDownload>& batch) {
+    if (batch.empty()) {
+        return;
+    }
+    {
+        const Common::FaultMonitor::GpuWaitTag tag{7};
+        scheduler.Finish();
+    }
+    for (const auto& d : batch) {
+        Core::Memory::Instance()->TryWriteBackingDownload(std::bit_cast<u8*>(d.device_addr),
+                                                          d.data, d.size);
+    }
+    batch.clear();
+}
+
+void TextureCache::DownloadImageMemory(ImageId image_id, bool sync,
+                                       std::vector<BatchedDownload>* batch) {
     Image& image = slot_images[image_id];
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         return;
@@ -200,6 +224,17 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
                               image.info.resources.layers * (image.info.num_bits / 8);
     ASSERT(download_size <= image.info.guest_size);
+    if (batch) {
+        // The download buffer is a 32 MB ring: write back what is pending before a wrap could
+        // reuse it. Half the ring, since a wrap also skips up to one image at its end.
+        u64 pending = download_size;
+        for (const auto& d : *batch) {
+            pending += d.size;
+        }
+        if (pending > 16_MB) {
+            FinishDownloads(*batch);
+        }
+    }
     const auto [download, offset] = download_buffer.Map(download_size);
     download_buffer.Commit();
     const vk::BufferImageCopy image_download = {
@@ -225,7 +260,9 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
                              Vulkan::GuestLayout(vk::ImageLayout::eTransferSrcOptimal),
                              download_buffer.Handle(), image_download);
 
-    if (sync) {
+    if (batch) {
+        batch->push_back({image.info.guest_address, download, download_size});
+    } else if (sync) {
         {
             const Common::FaultMonitor::GpuWaitTag tag{7};
             scheduler.Finish();
