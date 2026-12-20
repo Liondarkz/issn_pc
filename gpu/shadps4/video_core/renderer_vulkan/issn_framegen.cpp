@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -17,8 +18,10 @@
 
 #include "common/logging/log.h"
 #include "ffx_vk_fsr3_3_1_5_bridge.h"
+#include "issn_view.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/host_shaders/framegen_depth_comp.h"
+#include "video_core/host_shaders/framegen_rb_swap_comp.h"
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
@@ -125,11 +128,14 @@ struct State {
     std::deque<std::pair<u64, std::unique_ptr<VideoCore::UniqueBuffer>>> retired_buffers;
     bool captured = false;                 ///< a capture since the last TakeCapture
     float jitter_x = 0.0f, jitter_y = 0.0f; ///< its jitter
+    bool capture_reset = false;            ///< issn: latched reset from DLSS/resolve until taken
     Ticket ticket;                         ///< the flip being generated (Interpolate)
-    vk::UniqueDescriptorSetLayout depth_set_layout;
-    vk::UniquePipelineLayout depth_layout;
+    vk::UniqueDescriptorSetLayout storage_set_layout;
+    vk::UniquePipelineLayout storage_layout;
     vk::UniquePipeline depth_pipeline;
+    vk::UniquePipeline rb_swap_pipeline;
     bool depth_pipeline_failed = false;
+    bool rb_swap_pipeline_failed = false;
     FfxVkFsr3_3_1_6FrameGenerationContext* context = nullptr;
     u32 ctx_width = 0, ctx_height = 0, ctx_render_w = 0, ctx_render_h = 0;
     u64 frame_id = 0;
@@ -140,6 +146,10 @@ struct State {
     u64 generated = 0, copied = 0;
     std::chrono::steady_clock::time_point last_summary{};
     u64 summary_generated = 0, summary_copied = 0;
+    bool camera_logged = false;
+    bool camera_logged_live = false;
+    float camera_logged_vfov = 0.0f;
+    std::chrono::steady_clock::time_point last_camera_log{};
     std::string problem;
 
     State(const Instance& instance_, Scheduler& scheduler_)
@@ -214,7 +224,7 @@ struct State {
     }
 
     void Capture(vk::CommandBuffer cmdbuf, const Fsr4Aa::Input& d, const Fsr4Aa::Input& m, float jx,
-                 float jy) {
+                 float jy, bool reset_in) {
         Retire();
         Ensure(depth, vk::Format::eR32Sfloat, d.width, d.height);
         Ensure(motion, vk::Format::eR16G16Sfloat, m.width, m.height);
@@ -268,7 +278,78 @@ struct State {
         To(cmdbuf, motion, vk::ImageLayout::eGeneral);
         jitter_x = jx;
         jitter_y = jy;
+        // issn: latch reset so a second capture before TakeCapture cannot drop it.
+        capture_reset |= reset_in;
         captured = true;
+    }
+
+    void EnsureStorageLayout() {
+        if (storage_layout) {
+            return;
+        }
+        const vk::Device device = instance.GetDevice();
+        const vk::DescriptorSetLayoutBinding binding{
+            .binding = 0,
+            .descriptorType = vk::DescriptorType::eStorageImage,
+            .descriptorCount = 1,
+            .stageFlags = vk::ShaderStageFlagBits::eCompute,
+        };
+        storage_set_layout = Check<"create frame generation storage set layout">(
+            device.createDescriptorSetLayoutUnique({
+                .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor,
+                .bindingCount = 1,
+                .pBindings = &binding,
+            }));
+        storage_layout = Check<"create frame generation storage layout">(
+            device.createPipelineLayoutUnique({
+                .setLayoutCount = 1,
+                .pSetLayouts = &storage_set_layout.get(),
+            }));
+    }
+
+    // issn: inFAMOUS stores R and B swapped in internal images; swap in place around FSR 3.1 so
+    // optical flow sees RGB while dlss_composite still swaps scene and HUD together once.
+    bool SwapRedBlue(vk::CommandBuffer cmdbuf, Owned& img) {
+        if (rb_swap_pipeline_failed) {
+            return false;
+        }
+        const vk::Device device = instance.GetDevice();
+        if (!rb_swap_pipeline) {
+            EnsureStorageLayout();
+            const auto module = Compile(HostShaders::FRAMEGEN_RB_SWAP_COMP,
+                                        vk::ShaderStageFlagBits::eCompute, device);
+            if (!module) {
+                rb_swap_pipeline_failed = true;
+                std::printf("Frame generation: the R/B swap pass did not compile\n");
+                std::fflush(stdout);
+                return false;
+            }
+            rb_swap_pipeline = Check<"create frame generation R/B swap pipeline">(
+                device.createComputePipelineUnique(
+                    {}, vk::ComputePipelineCreateInfo{
+                            .stage{
+                                .stage = vk::ShaderStageFlagBits::eCompute,
+                                .module = module,
+                                .pName = "main",
+                            },
+                            .layout = storage_layout.get(),
+                        }));
+            device.destroyShaderModule(module);
+        }
+        To(cmdbuf, img, vk::ImageLayout::eGeneral);
+        const vk::DescriptorImageInfo info{.imageView = *img.view,
+                                           .imageLayout = vk::ImageLayout::eGeneral};
+        const vk::WriteDescriptorSet write{
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = vk::DescriptorType::eStorageImage,
+            .pImageInfo = &info,
+        };
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *rb_swap_pipeline);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *storage_layout, 0, write);
+        cmdbuf.dispatch((img.width + 7) / 8, (img.height + 7) / 8, 1);
+        To(cmdbuf, img, vk::ImageLayout::eGeneral);
+        return true;
     }
 
     /// The captured depth turned round in place (framegen_depth.comp). ISSN_FRAME_GEN_DEPTH=raw
@@ -283,23 +364,7 @@ struct State {
         }
         const vk::Device device = instance.GetDevice();
         if (!depth_pipeline) {
-            const vk::DescriptorSetLayoutBinding binding{
-                .binding = 0,
-                .descriptorType = vk::DescriptorType::eStorageImage,
-                .descriptorCount = 1,
-                .stageFlags = vk::ShaderStageFlagBits::eCompute,
-            };
-            depth_set_layout = Check<"create frame generation depth set layout">(
-                device.createDescriptorSetLayoutUnique({
-                    .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptor,
-                    .bindingCount = 1,
-                    .pBindings = &binding,
-                }));
-            depth_layout = Check<"create frame generation depth layout">(
-                device.createPipelineLayoutUnique({
-                    .setLayoutCount = 1,
-                    .pSetLayouts = &depth_set_layout.get(),
-                }));
+            EnsureStorageLayout();
             const auto module =
                 Compile(HostShaders::FRAMEGEN_DEPTH_COMP, vk::ShaderStageFlagBits::eCompute, device);
             if (!module) {
@@ -317,7 +382,7 @@ struct State {
                                 .module = module,
                                 .pName = "main",
                             },
-                            .layout = depth_layout.get(),
+                            .layout = storage_layout.get(),
                         }));
             device.destroyShaderModule(module);
         }
@@ -331,14 +396,14 @@ struct State {
             .pImageInfo = &info,
         };
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *depth_pipeline);
-        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *depth_layout, 0, write);
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *storage_layout, 0, write);
         cmdbuf.dispatch((depth.width + 7) / 8, (depth.height + 7) / 8, 1);
         To(cmdbuf, depth, vk::ImageLayout::eGeneral); // write -> FSR's reads
     }
 
     bool Interpolate(vk::CommandBuffer cmdbuf, u32 width, u32 height, float frame_ms) {
-        if (g_reset_request.exchange(false, std::memory_order_relaxed)) {
-            reset = true; // switched on again from the menu: no history across the gap
+        if (g_reset_request.exchange(false, std::memory_order_relaxed) || ticket.reset) {
+            reset = true; // issn: menu re-enable or forwarded DLSS/resolve reset starts fresh history
         }
         if (context && (ctx_width != width || ctx_height != height ||
                         ctx_render_w != depth.width || ctx_render_h != depth.height)) {
@@ -391,6 +456,44 @@ struct State {
             return v && v[0] == '+' ? 1.0f : -1.0f;
         }();
         InvertDepth(cmdbuf);
+        // issn: feed FSR 3.1 the game's real clip planes, vertical FOV, and cm-to-m scale for depth conversion.
+        float cam_near = 0.1f;
+        float cam_far = 10000.0f;
+        float cam_to_meters = 1.0f;
+        float cam_vfov = 1.0f;
+        bool cam_live = false;
+        {
+            float n = 0.0f, f = 0.0f, vfov = 0.0f, scale = 0.0f;
+            if (IssnView::CameraForFrameGen(n, f, vfov, scale) && std::isfinite(n) &&
+                std::isfinite(f) && std::isfinite(vfov) && std::isfinite(scale) && n > 0.0f &&
+                f > n && vfov > 0.05f && vfov < 3.0f && scale > 0.0f) {
+                cam_near = n;
+                cam_far = f;
+                cam_vfov = vfov;
+                cam_to_meters = scale;
+                cam_live = true;
+            }
+        }
+        {
+            constexpr float kOneDegRad = 3.14159265358979323846f / 180.0f;
+            constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
+            const auto now = std::chrono::steady_clock::now();
+            const bool first_or_live = !camera_logged || (cam_live && !camera_logged_live);
+            const bool fov_shifted =
+                camera_logged && std::fabs(cam_vfov - camera_logged_vfov) > kOneDegRad &&
+                now - last_camera_log >= std::chrono::seconds(10);
+            if (first_or_live || fov_shifted) {
+                camera_logged = true;
+                camera_logged_live |= cam_live;
+                camera_logged_vfov = cam_vfov;
+                last_camera_log = now;
+                std::printf("Frame generation: camera near %.2f, far %.0f, vFOV %.1f deg "
+                            "(%.3f rad), to_meters %.4g%s\n",
+                            cam_near, cam_far, cam_vfov * kRadToDeg, cam_vfov, cam_to_meters,
+                            cam_live ? "" : " (defaults)");
+                std::fflush(stdout);
+            }
+        }
         const u64 id = ++frame_id;
         const FfxVkFsr3_3_1_6FrameGenerationPrepareInfo prepare{
             .commandBuffer = cmdbuf,
@@ -407,10 +510,10 @@ struct State {
             .minLuminance = 0.0f,
             .maxLuminance = 1.0f,
             .transferFunction = FFX_VK_FSR3_3_1_6_FRAMEGEN_TRANSFER_SRGB,
-            .cameraNear = 0.1f,
-            .cameraFar = 10000.0f,
-            .viewSpaceToMeters = 1.0f,
-            .cameraVerticalFovRadians = 1.0f,
+            .cameraNear = cam_near,
+            .cameraFar = cam_far,
+            .viewSpaceToMeters = cam_to_meters,
+            .cameraVerticalFovRadians = cam_vfov,
             .cameraPosition = {0.0f, 0.0f, 0.0f},
             .cameraUp = {0.0f, 1.0f, 0.0f},
             .cameraRight = {1.0f, 0.0f, 0.0f},
@@ -453,9 +556,18 @@ struct State {
 
     float FrameMs() {
         const auto now = std::chrono::steady_clock::now();
-        float frame_ms = std::chrono::duration<float, std::milli>(now - last_generate).count();
+        if (last_generate == std::chrono::steady_clock::time_point{}) {
+            last_generate = now;
+            return 16.6f;
+        }
+        const float frame_ms = std::chrono::duration<float, std::milli>(now - last_generate).count();
         last_generate = now;
-        return frame_ms > 1.0f && frame_ms < 200.0f ? frame_ms : 16.6f;
+        if (frame_ms > 100.0f) {
+            // issn: > 100 ms since last generated frame indicates stale history (pause/menu/load).
+            reset = true;
+            return 16.6f;
+        }
+        return frame_ms > 1.0f ? frame_ms : 16.6f;
     }
 
     void Tell(bool have_capture, bool hudless) {
@@ -499,8 +611,9 @@ struct State {
     }
 
     Ticket TakeCapture() {
-        Ticket taken{captured, jitter_x, jitter_y};
+        Ticket taken{captured, jitter_x, jitter_y, capture_reset};
         captured = false;
+        capture_reset = false;
         return taken;
     }
 
@@ -525,14 +638,22 @@ struct State {
              height);
         Barrier(cmdbuf, scene, vk::ImageLayout::eTransferSrcOptimal,
                 vk::ImageLayout::eShaderReadOnlyOptimal);
-        To(cmdbuf, color, vk::ImageLayout::eGeneral);
+        const bool swapped = SwapRedBlue(cmdbuf, color);
+        if (!swapped) {
+            To(cmdbuf, color, vk::ImageLayout::eGeneral);
+        }
         To(cmdbuf, output, vk::ImageLayout::eGeneral);
         if (!Interpolate(cmdbuf, width, height, frame_ms)) {
             reset = true;
+            last_generate = {};
             return std::nullopt;
         }
         reset = false;
         misses = 0;
+        if (swapped) {
+            // issn: swap back to BGR so dlss_composite swaps scene and HUD together once.
+            SwapRedBlue(cmdbuf, output);
+        }
         To(cmdbuf, output, vk::ImageLayout::eShaderReadOnlyOptimal);
         Count(true);
         return SceneFrame{
@@ -546,7 +667,6 @@ struct State {
                   u32 width, u32 height) {
         Retire();
         const bool have_capture = flip.captured;
-        const float frame_ms = FrameMs();
         ticket = flip;
         Tell(have_capture, false);
         // The composed frame (the post pass wrote it) into FSR's colour image.
@@ -554,6 +674,8 @@ struct State {
         Barrier(cmdbuf, out, vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal);
         bool generated = false;
         if (have_capture && !g_failed.load(std::memory_order_relaxed)) {
+            // issn: only advance FrameMs when actually interpolating so skipped flips do not skew deltas.
+            const float frame_ms = FrameMs();
             Ensure(color, ColorFormat, width, height);
             Ensure(output, ColorFormat, width, height);
             To(cmdbuf, color, vk::ImageLayout::eTransferDstOptimal);
@@ -571,11 +693,10 @@ struct State {
             }
         }
         if (!generated) {
-            // No inputs this frame or a failure: the frame itself. The next generation starts a
-            // new history only after a few such flips (a menu, a movie): the game also flips a
-            // frame now and then without rendering a new one (10-30 log: captures and flips
-            // without one alternating while playing), and a reset there made the next
-            // interpolated frame start from nothing.
+            // No inputs this frame or a failure: the frame itself. The game also flips a frame now
+            // and then without rendering a new one while playing (10-30 log: captures and flips
+            // without one alternate), so only a run of them (a menu, a movie) resets; FrameMs
+            // resets on its own after a gap over 100 ms.
             if (++misses >= 4 || !have_capture && g_failed.load(std::memory_order_relaxed)) {
                 reset = true;
             }
@@ -640,13 +761,13 @@ bool Active() {
 
 void Capture(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
              const Fsr4Aa::Input& depth, const Fsr4Aa::Input& motion, float jitter_x,
-             float jitter_y) {
+             float jitter_y, bool reset) {
     if (!Active()) {
         return;
     }
     State& state = Get(instance, scheduler);
     std::scoped_lock lock{state.mutex};
-    state.Capture(cmdbuf, depth, motion, jitter_x, jitter_y);
+    state.Capture(cmdbuf, depth, motion, jitter_x, jitter_y, reset);
 }
 
 Ticket TakeCapture() {

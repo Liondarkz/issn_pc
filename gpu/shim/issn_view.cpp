@@ -10,8 +10,10 @@
 #include "../../src/fov_hook.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -116,11 +118,18 @@ void Apply() {
 
 } // namespace
 
+// issn: screen aspect from issngpu.cpp / issn_game_patches.cpp for camera matching and narrow-screen scaling.
+namespace IssnShape {
+extern double g_aspect;
+} // namespace IssnShape
+
 // Field of view (src/fov_hook.h): the cave the camera's four sites and the angle readers read, in
 // a read-write page next to the image: 0.5 x the menu's factor, the factor, and the camera SetFov
 // last saw. A thread of its own (the draw distance one exists only when that hook is in place).
 namespace {
-IssnFovCave* fov_cave = nullptr;
+std::atomic<IssnFovCave*> fov_cave{nullptr};
+// issn: last valid live vertical FOV (rad) so frame gen survives transient stale guest camera pointers.
+std::atomic<float> cached_vfov{0.0f};
 
 // The camera works its tan out only when its angle (+0x590) differs from the target (+0x5d4):
 // a nudge to the angle makes its next update do it again with the new factor.
@@ -133,18 +142,64 @@ float ReadFloat(const unsigned char* at) {
 // A slot holds a camera when its state agrees with itself: angle and target in range, an aspect,
 // and a tan its update made from the angle with one of the menu's factors (0.9x to 1.4x; a camera
 // that missed earlier nudges still has an older one).
-bool LooksLikeCamera(const unsigned char* camera) {
+bool ReadCamera(const unsigned char* camera, float& aspect_out, float& tan_half_out) {
     const float angle = ReadFloat(camera + 0x590), target = ReadFloat(camera + 0x5d4);
     const float aspect = ReadFloat(camera + 0x59c), tan_half = ReadFloat(camera + 0x5a4);
     if (!(angle > 0.05f && angle < 3.5f && target > 0.05f && target < 3.5f && aspect > 0.3f && aspect < 5.0f)) {
         return false;
     }
-    return tan_half > std::tan(0.5f * 0.89f * angle) - 1e-3f && tan_half < std::tan(0.5f * 1.41f * angle) + 1e-3f;
+    if (!(tan_half > std::tan(0.5f * 0.89f * angle) - 1e-3f &&
+          tan_half < std::tan(0.5f * 1.41f * angle) + 1e-3f)) {
+        return false;
+    }
+    aspect_out = aspect;
+    tan_half_out = tan_half;
+    return true;
 }
 
-void NudgeCameras(float factor) {
+bool LooksLikeCamera(const unsigned char* camera) {
+    float aspect = 0.0f, tan_half = 0.0f;
+    return ReadCamera(camera, aspect, tan_half);
+}
+
+// issn: +0x5a4 is tan(vfov/2) (Hor+ engine: wider aspects keep tanY; narrow patch scales tanY by (16/9)/aspect).
+float ReadLiveVerticalFov() {
+    IssnFovCave* cave = fov_cave.load(std::memory_order_acquire);
+    if (!cave) {
+        return 0.0f;
+    }
+    constexpr double kBaseAspect = 16.0 / 9.0;
+    const double target_aspect = IssnShape::g_aspect > 0.0 ? IssnShape::g_aspect : kBaseAspect;
+    const float narrow_scale =
+        target_aspect < kBaseAspect - 1e-6 ? static_cast<float>(kBaseAspect / target_aspect) : 1.0f;
+
+    float fallback_vfov = 0.0f;
+    for (const std::uint64_t at : cave->camera) {
+        if (at < (1ull << 32) || at >= (1ull << 47) || (at & 3ull) != 0) {
+            continue;
+        }
+        const auto* camera = reinterpret_cast<const unsigned char*>(at);
+        float aspect = 0.0f, tan_half = 0.0f;
+        if (!ReadCamera(camera, aspect, tan_half)) {
+            continue;
+        }
+        const float vfov = 2.0f * std::atan(tan_half * narrow_scale);
+        if (!std::isfinite(vfov) || !(vfov > 0.05f && vfov < 3.0f)) {
+            continue;
+        }
+        if (std::abs(double(aspect) - target_aspect) < 0.05 * target_aspect) {
+            return vfov;
+        }
+        if (fallback_vfov == 0.0f) {
+            fallback_vfov = vfov;
+        }
+    }
+    return fallback_vfov;
+}
+
+void NudgeCameras(IssnFovCave* cave, float factor) {
     int nudged = 0, seen = 0;
-    for (const std::uint64_t at : fov_cave->camera) {
+    for (const std::uint64_t at : cave->camera) {
         if (at < (1ull << 32) || at >= (1ull << 47)) {
             continue;
         }
@@ -162,17 +217,47 @@ void NudgeCameras(float factor) {
 }
 
 void ApplyFov() {
+    IssnFovCave* cave = fov_cave.load(std::memory_order_acquire);
+    if (!cave) {
+        return;
+    }
     const float factor = IssnView::ClampFov(IssnSettings::Get().fov);
-    if (fov_cave->factor != factor) {
-        fov_cave->factor = factor;
-        fov_cave->half_factor = 0.5f * factor;
-        NudgeCameras(factor);
+    if (cave->factor != factor) {
+        cave->factor = factor;
+        cave->half_factor = 0.5f * factor;
+        NudgeCameras(cave, factor);
     }
 }
 } // namespace
 
+namespace IssnView {
+
+bool CameraForFrameGen(float& near_plane, float& far_plane, float& vfov_rad, float& to_meters) {
+    // issn: 1 game unit = 1 cm (default near 10 = 0.1 m, LOD bands 400..15000 = 4..150 m).
+    constexpr float kViewSpaceToMeters = 0.01f;
+    float vfov = ReadLiveVerticalFov();
+    if (vfov > 0.0f) {
+        cached_vfov.store(vfov, std::memory_order_relaxed);
+    } else {
+        vfov = cached_vfov.load(std::memory_order_relaxed);
+        if (!(vfov > 0.0f)) {
+            return false;
+        }
+    }
+    const auto& s = IssnSettings::Get();
+    const bool view_on = s.view_supported.load(std::memory_order_relaxed);
+    near_plane = view_on ? ClampNearClip(s.near_clip.load(std::memory_order_relaxed)) : 10.0f;
+    far_plane = view_on ? ClampFarClip(s.far_clip.load(std::memory_order_relaxed)) : 1.0e7f;
+    vfov_rad = vfov;
+    to_meters = kViewSpaceToMeters;
+    return std::isfinite(near_plane) && std::isfinite(far_plane) && std::isfinite(vfov_rad) &&
+           near_plane > 0.0f && far_plane > near_plane && vfov_rad > 0.05f && vfov_rad < 3.0f;
+}
+
+} // namespace IssnView
+
 extern "C" void issn_fov_attach(IssnFovCave* cave) {
-    fov_cave = cave;
+    fov_cave.store(cave, std::memory_order_release);
     ApplyFov(); // before the game's first frame
     IssnSettings::Get().fov_supported = true;
     std::printf("Field of view: menu control ready (x%.2f)\n", IssnSettings::Get().fov.load());

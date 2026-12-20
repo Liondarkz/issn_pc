@@ -1853,8 +1853,13 @@ void Rasterizer::DlssResolve() {
                 return Fsr4Aa::Input{image.GetImage(), vk::ImageView{}, image.info.size.width,
                                      image.info.size.height, image.info.pixel_format};
             };
+            // issn: forward DLSS/resolve history resets (gaps, jitter switches) into frame gen.
+            const bool fg_reset =
+                dlss_reset_pending || ((dlss_phase_in == 4) != dlss_last_explicit) ||
+                (!Dlss::OwnUpscaler() && (dlss_phase_in == 1 || dlss_phase_in == 2) &&
+                 Dlss::g_jitter_combo.load(std::memory_order_relaxed) != dlss_last_combo);
             FrameGen::Capture(instance, scheduler, scheduler.AcquireCommandBuffer().Handle(),
-                              fg_input(*fg_depth), fg_input(*fg_motion), jx, jy);
+                              fg_input(*fg_depth), fg_input(*fg_motion), jx, jy, fg_reset);
         }
     }
     bool evaluated = false;

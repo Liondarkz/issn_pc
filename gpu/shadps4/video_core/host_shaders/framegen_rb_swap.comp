@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#version 450
+
+// issn: inFAMOUS keeps R and B swapped in internal images; swap in place around FSR 3.1 so
+// optical flow sees RGB while dlss_composite still swaps scene and HUD together once.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D img;
+
+void main() {
+    const ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = imageSize(img);
+    if (pos.x >= size.x || pos.y >= size.y) {
+        return;
+    }
+    const vec4 c = imageLoad(img, pos);
+    imageStore(img, pos, c.bgra);
+}
