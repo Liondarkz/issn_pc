@@ -127,16 +127,27 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     const s64 device_local_memory = static_cast<s64>(instance.GetTotalMemoryBudget());
     const s64 min_spacing_expected = device_local_memory - 1_GB;
     const s64 min_spacing_critical = device_local_memory - 512_MB;
-    const s64 mem_threshold = std::min<s64>(device_local_memory, TARGET_GC_THRESHOLD);
-    const s64 min_vacancy_expected = (6 * mem_threshold) / 10;
-    const s64 min_vacancy_critical = (2 * mem_threshold) / 10;
-    pressure_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
-                      DEFAULT_PRESSURE_GC_MEMORY));
-    critical_gc_memory = static_cast<u64>(
-        std::max<u64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
-                      DEFAULT_CRITICAL_GC_MEMORY));
-    trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
+    if (device_local_memory <= TARGET_GC_THRESHOLD) {
+        small_card = true;
+        // issn: on <= 8 GB cards keep textures in VRAM closer to budget so the driver can demote
+        // cold pages to RAM instead of evicting and re-uploading while gigabytes remain free.
+        pressure_gc_memory =
+            static_cast<u64>(std::max<s64>(min_spacing_expected, DEFAULT_PRESSURE_GC_MEMORY));
+        critical_gc_memory =
+            static_cast<u64>(std::max<s64>(min_spacing_critical, DEFAULT_CRITICAL_GC_MEMORY));
+        trigger_gc_memory = 0;
+    } else {
+        const s64 mem_threshold = TARGET_GC_THRESHOLD;
+        const s64 min_vacancy_expected = (6 * mem_threshold) / 10;
+        const s64 min_vacancy_critical = (2 * mem_threshold) / 10;
+        pressure_gc_memory = static_cast<u64>(std::max<u64>(
+            std::min(device_local_memory - min_vacancy_expected, min_spacing_expected),
+            DEFAULT_PRESSURE_GC_MEMORY));
+        critical_gc_memory = static_cast<u64>(std::max<u64>(
+            std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
+            DEFAULT_CRITICAL_GC_MEMORY));
+        trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
+    }
 }
 
 TextureCache::~TextureCache() {
@@ -2192,20 +2203,40 @@ void TextureCache::GarbageCollectImages() {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_report >= std::chrono::seconds(60)) {
             last_report = now;
-            std::printf("Video memory: %llu of %llu MB the driver allows now\n",
+            const u32 parked = demoted_images.load(std::memory_order_relaxed);
+            std::printf("Video memory: %llu of %llu MB the driver allows now, %u textures parked "
+                        "in system RAM priority\n",
                         static_cast<unsigned long long>(usage >> 20),
-                        static_cast<unsigned long long>(budget >> 20));
+                        static_cast<unsigned long long>(budget >> 20), parked);
             std::fflush(stdout);
         }
     }
     u64 pressure_limit = pressure_gc_memory;
     u64 critical_limit = critical_gc_memory;
     bool emergency = false;
-    if (budget_now > 2_GB) {
+    const bool small_live = small_card && budget_now > 2_GB;
+    if (small_live) {
+        // issn: assign small-card tiers directly from live budget instead of the pre-cut startup total.
+        pressure_limit = budget_now - 768_MB;
+        critical_limit = budget_now - 512_MB;
+        emergency = total_used_memory + 384_MB >= budget_now;
+        static bool logged_limits = false;
+        if (!logged_limits) {
+            logged_limits = true;
+            std::printf("Video memory: textures stay until %llu MB, freeing old ones from %llu MB, "
+                        "emergency at %llu MB (driver allows %llu MB)\n",
+                        static_cast<unsigned long long>(pressure_limit >> 20),
+                        static_cast<unsigned long long>(critical_limit >> 20),
+                        static_cast<unsigned long long>((budget_now - 384_MB) >> 20),
+                        static_cast<unsigned long long>(budget_now >> 20));
+            std::fflush(stdout);
+        }
+    } else if (budget_now > 2_GB) {
         pressure_limit = std::min<u64>(pressure_limit, budget_now - 1_GB);
         critical_limit = std::min<u64>(critical_limit, budget_now - 512_MB);
-        // Cards of 8 GB or less fill up in one loading burst (issue 32): a wider margin there.
-        const u64 margin = budget_now <= 8_GB ? 768_MB : 384_MB;
+        // issn: cards of 8 GB or less fill up in one loading burst (issue 32); keep a 512 MB
+        // margin vs 384 MB on larger cards without evicting too early.
+        const u64 margin = budget_now <= 8_GB ? 512_MB : 384_MB;
         emergency = total_used_memory + margin >= budget_now;
     }
     if (emergency) {
@@ -2214,11 +2245,15 @@ void TextureCache::GarbageCollectImages() {
         if (now - last_told >= std::chrono::seconds(30)) {
             last_told = now;
             std::printf("Video memory nearly full (%llu of %llu MB the driver allows now): "
-                        "freeing textures not used for half a second\n",
+                        "freeing recently unused textures\n",
                         static_cast<unsigned long long>(total_used_memory >> 20),
                         static_cast<unsigned long long>(budget_now >> 20));
             std::fflush(stdout);
         }
+    }
+    if (small_live && total_used_memory < pressure_limit && !emergency) {
+        // issn: avoid GC walks while well below pressure so idle textures are not destroyed and re-uploaded.
+        return;
     }
     if (total_used_memory < trigger_gc_memory && !emergency) {
         return;
@@ -2233,11 +2268,18 @@ void TextureCache::GarbageCollectImages() {
     bool aggresive = false;
     u64 ticks_to_destroy = 0;
     size_t num_deletions = 0;
+    const bool can_demote = small_live && instance.IsMemoryPrioritySupported() &&
+                            VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDeviceMemoryPriorityEXT != nullptr;
 
     const auto configure = [&](bool allow_aggressive) {
         pressured = emergency || total_used_memory >= pressure_limit;
         aggresive = allow_aggressive && total_used_memory >= critical_limit;
-        ticks_to_destroy = emergency ? 30 : aggresive ? 160 : pressured ? 80 : 16;
+        if (small_live) {
+            // issn: evict older textures first under mild pressure and younger only when serious.
+            ticks_to_destroy = emergency ? 30 : aggresive ? 60 : pressured ? 120 : 240;
+        } else {
+            ticks_to_destroy = emergency ? 30 : aggresive ? 160 : pressured ? 80 : 16;
+        }
         ticks_to_destroy = std::min(ticks_to_destroy, gc_tick);
         num_deletions = emergency ? 200 : aggresive ? 40 : pressured ? 20 : 10;
     };
@@ -2245,8 +2287,15 @@ void TextureCache::GarbageCollectImages() {
         if (num_deletions == 0) {
             return true;
         }
-        --num_deletions;
         auto& image = slot_images[image_id];
+        const bool mild_demote = can_demote && pressured && !aggresive && !emergency &&
+                                 total_used_memory < critical_limit;
+        if (mild_demote && image.backing &&
+            image.backing->image.demoted.load(std::memory_order_relaxed)) {
+            // issn: keep already-parked images untouched under mild pressure until critical/emergency.
+            return false;
+        }
+        --num_deletions;
         const bool download = image.SafeToDownload();
         const bool tiled = image.info.IsTiled();
         if (tiled && download) {
@@ -2254,6 +2303,15 @@ void TextureCache::GarbageCollectImages() {
             return false;
         }
         if (download && !pressured) {
+            return false;
+        }
+        if (mild_demote && !download && image.backing && image.backing->image.memory) {
+            // issn: park dedicated images at priority 0 under mild pressure instead of destroying them.
+            VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDeviceMemoryPriorityEXT(
+                static_cast<VkDevice>(instance.GetDevice()), image.backing->image.memory, 0.0f);
+            if (!image.backing->image.demoted.exchange(true, std::memory_order_release)) {
+                demoted_images.fetch_add(1, std::memory_order_relaxed);
+            }
             return false;
         }
         if (download) {
@@ -2285,13 +2343,29 @@ void TextureCache::GarbageCollectImages() {
         }
         return clean_up(image_id);
     };
+    const auto run_pass = [&] {
+        if (small_live && (emergency || total_used_memory >= critical_limit) &&
+            demoted_images.load(std::memory_order_relaxed) > 0) {
+            // issn: under critical/emergency pressure, free already-parked images before live ones.
+            lru_cache.ForEachItem([&](ImageId image_id) {
+                const auto& img = slot_images[image_id];
+                if (!img.backing || !img.backing->image.demoted.load(std::memory_order_relaxed)) {
+                    return false;
+                }
+                return old_enough(image_id);
+            });
+        }
+        if (num_deletions > 0) {
+            lru_cache.ForEachItem(old_enough);
+        }
+    };
     configure(false);
-    lru_cache.ForEachItem(old_enough);
+    run_pass();
 
     if (!emergency && total_used_memory >= critical_limit) {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);
-        lru_cache.ForEachItem(old_enough);
+        run_pass();
     }
 }
 
@@ -2420,6 +2494,19 @@ void TextureCache::TouchImage(const Image& image) {
     std::atomic_ref<u64>{const_cast<u64&>(image.gc_touch)}.store(
         std::atomic_ref<u64>{const_cast<u64&>(gc_tick)}.load(std::memory_order_relaxed),
         std::memory_order_relaxed);
+    if (auto* const backing = image.backing;
+        backing && backing->image.demoted.load(std::memory_order_relaxed)) {
+        // issn: restore base VRAM priority when a parked dedicated image is used again.
+        if (backing->image.demoted.exchange(false, std::memory_order_acq_rel)) {
+            demoted_images.fetch_sub(1, std::memory_order_relaxed);
+            if (instance.IsMemoryPrioritySupported() && backing->image.memory &&
+                VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDeviceMemoryPriorityEXT) {
+                VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDeviceMemoryPriorityEXT(
+                    static_cast<VkDevice>(instance.GetDevice()), backing->image.memory,
+                    backing->image.base_priority);
+            }
+        }
+    }
 }
 
 bool TextureCache::UsedSince(const Image& image, u64 tick) const {
@@ -2431,6 +2518,12 @@ void TextureCache::DeleteImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(!image.IsTracked(), "Image was not untracked");
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");
+    // issn: decrement the parked counter if a demoted image is freed before being re-touched.
+    for (auto& backing : image.backing_images) {
+        if (backing.image.demoted.exchange(false, std::memory_order_acq_rel)) {
+            demoted_images.fetch_sub(1, std::memory_order_relaxed);
+        }
+    }
     InvalidatePreparedImages();
 
     // Remove any registered meta areas - unless another registered image still uses the same

@@ -411,6 +411,24 @@ bool Instance::CreateDevice() {
     }
     supports_memory_budget = add_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     g_driver_budget.store(supports_memory_budget, std::memory_order_relaxed); // vk_memory_budget.h
+    // issn: from iss_pc (shadPS4-Infamous-FixBuild e35e04dc). With the card full, the driver
+    // moves the least used device memory out to system RAM instead of failing or thrashing.
+    // ISSN_PAGEABLE_VRAM=0 turns it off.
+    if (const char* pageable = std::getenv("ISSN_PAGEABLE_VRAM"); !pageable || pageable[0] != '0') {
+        const auto pageable_chain =
+            physical_device.getFeatures2<vk::PhysicalDeviceFeatures2,
+                                         vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
+                                         vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
+        pageable_device_local_memory =
+            pageable_chain.get<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>().memoryPriority &&
+            pageable_chain.get<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>()
+                .pageableDeviceLocalMemory &&
+            add_extension(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) &&
+            add_extension(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+    }
+    std::printf("Video memory: pageable %s\n",
+                pageable_device_local_memory ? "on (the driver may move VRAM to RAM)" : "off");
+    std::fflush(stdout);
     if (const char* fault = std::getenv("SHADPS4_DEVICE_FAULT"); fault && fault[0] == '1') {
         device_fault = add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         LOG_INFO(Render_Vulkan, "DeviceFault: VK_EXT_device_fault {}",
@@ -742,6 +760,12 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceImageViewMinLodFeaturesEXT{
             .minLod = true,
         },
+        vk::PhysicalDeviceMemoryPriorityFeaturesEXT{
+            .memoryPriority = true,
+        },
+        vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT{
+            .pageableDeviceLocalMemory = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -789,6 +813,10 @@ bool Instance::CreateDevice() {
     }
     if (!image_view_min_lod) {
         device_chain.unlink<vk::PhysicalDeviceImageViewMinLodFeaturesEXT>();
+    }
+    if (!pageable_device_local_memory) {
+        device_chain.unlink<vk::PhysicalDeviceMemoryPriorityFeaturesEXT>();
+        device_chain.unlink<vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT>();
     }
 
     // The heap feature struct is unknown to the project's Vulkan-Hpp chain traits, so it is
@@ -1249,8 +1277,13 @@ void Instance::CreateAllocator() {
     if (const char* v = std::getenv("SHADPS4_VMA_BLOCK_MB"); v && std::atoi(v) >= 16) {
         block_bytes = u64(std::min(std::atoi(v), 1024)) << 20;
     }
+    VmaAllocatorCreateFlags allocator_flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    if (pageable_device_local_memory) {
+        // issn: enable VMA priority forwarding when VK_EXT_memory_priority is active.
+        allocator_flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
+    }
     const VmaAllocatorCreateInfo allocator_info = {
-        .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
+        .flags = allocator_flags,
         .physicalDevice = physical_device,
         .device = *device,
         .preferredLargeHeapBlockSize = block_bytes,

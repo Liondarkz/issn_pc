@@ -109,42 +109,78 @@ void UniqueImage::Destroy() {
         vmaDestroyImage(allocator, image, allocation);
         image = vk::Image{};
         allocation = {};
+        memory = VK_NULL_HANDLE;
+        demoted.store(false, std::memory_order_relaxed);
     }
 }
 
-void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
+void UniqueImage::Create(const vk::ImageCreateInfo& image_ci, bool memory_priority,
+                         float priority) {
     this->image_ci = image_ci;
     ASSERT(!image);
+    const VkImageCreateInfo image_ci_unsafe = static_cast<VkImageCreateInfo>(image_ci);
+    // v1.0.2: over VMA's budget, retry without it (vk_memory_budget.h) instead of asserting.
+    const u64 approx_bytes = u64{image_ci.extent.width} * image_ci.extent.height *
+                             image_ci.extent.depth * image_ci.arrayLayers * 4;
+    u64 real_bytes = approx_bytes;
+    if (memory_priority && static_cast<VkDevice>(device) != VK_NULL_HANDLE &&
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceImageMemoryRequirements) {
+        // issn: query true driver size so BCn/MSAA/mips cross the 8 MB dedicated threshold accurately.
+        const VkDeviceImageMemoryRequirements req_info = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+            .pNext = nullptr,
+            .pCreateInfo = &image_ci_unsafe,
+            .planeAspect = VkImageAspectFlagBits{},
+        };
+        VkMemoryRequirements2 mem_reqs = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = nullptr,
+            .memoryRequirements = {},
+        };
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceImageMemoryRequirements(
+            static_cast<VkDevice>(device), &req_info, &mem_reqs);
+        if (mem_reqs.memoryRequirements.size > 0) {
+            real_bytes = mem_reqs.memoryRequirements.size;
+        }
+    }
+
+    // issn: VMA ignores priority on default-pool sub-allocations, so >= 8 MB images go dedicated.
+    const bool dedicated = memory_priority && real_bytes >= 8_MB;
+    VmaAllocationCreateFlags alloc_flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+    if (dedicated) {
+        alloc_flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    }
     VmaAllocationCreateInfo alloc_info = {
-        .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT,
+        .flags = alloc_flags,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         .requiredFlags = 0,
         .preferredFlags = 0,
         .pool = VK_NULL_HANDLE,
         .pUserData = nullptr,
+        .priority = priority,
     };
 
-    const VkImageCreateInfo image_ci_unsafe = static_cast<VkImageCreateInfo>(image_ci);
     VkImage unsafe_image{};
-    // v1.0.2: over VMA's budget, retry without it (vk_memory_budget.h) instead of asserting.
-    const u64 approx_bytes = u64{image_ci.extent.width} * image_ci.extent.height *
-                             image_ci.extent.depth * image_ci.arrayLayers * 4;
+    VmaAllocationInfo vma_info{};
     VkResult result = Vulkan::AllocateWithBudgetRetry(
-        allocator, alloc_info, "image", approx_bytes,
+        allocator, alloc_info, "image", real_bytes,
         [&] {
-            return fmt::format("{}x{}x{} layers {} mips {} {} (size ~ at 4 bytes per texel)",
+            return fmt::format("{}x{}x{} layers {} mips {} {}",
                                image_ci.extent.width, image_ci.extent.height,
                                image_ci.extent.depth, image_ci.arrayLayers, image_ci.mipLevels,
                                vk::to_string(image_ci.format));
         },
         [&](const VmaAllocationCreateInfo& ci) {
             return vmaCreateImage(allocator, &image_ci_unsafe, &ci, &unsafe_image, &allocation,
-                                  nullptr);
+                                  &vma_info);
         });
     ASSERT_MSG(result == VK_SUCCESS, "Failed allocating image {}x{} {} with error {}",
                image_ci.extent.width, image_ci.extent.height, vk::to_string(image_ci.format),
                vk::to_string(vk::Result{result}));
     image = vk::Image{unsafe_image};
+    base_priority = priority;
+    memory = (dedicated && vma_info.offset == 0) ? vma_info.deviceMemory : VK_NULL_HANDLE;
+    demoted.store(false, std::memory_order_relaxed);
 }
 
 Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
@@ -225,7 +261,11 @@ Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
     backing = &backing_images.emplace_back();
     backing->num_samples = info.num_samples;
     backing->image = UniqueImage{instance->GetDevice(), instance->GetAllocator()};
-    backing->image.Create(image_ci);
+    // issn: reserve priority 1.0 for real render/depth targets; ordinary textures get 0.5.
+    const bool is_target = info.props.is_render_target || info.props.is_depth ||
+                           usage.render_target || usage.depth_target;
+    backing->image.Create(image_ci, instance->IsMemoryPrioritySupported(),
+                          is_target ? 1.0f : 0.5f);
 
     Vulkan::SetObjectName(instance->GetDevice(), GetImage(),
                           "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{}", info.size.width,
@@ -1076,7 +1116,10 @@ void Image::SetBackingSamples(u32 num_samples, bool copy_backing) {
         new_backing->num_samples = num_samples;
         new_backing->scale = cur_scale;
         new_backing->image = UniqueImage{instance->GetDevice(), instance->GetAllocator()};
-        new_backing->image.Create(new_image_ci);
+        const bool is_target = info.props.is_render_target || info.props.is_depth ||
+                               usage.render_target || usage.depth_target;
+        new_backing->image.Create(new_image_ci, instance->IsMemoryPrioritySupported(),
+                                  is_target ? 1.0f : 0.5f);
 
         Vulkan::SetObjectName(instance->GetDevice(), new_backing->image.image,
                               "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (backing)",
@@ -1167,7 +1210,10 @@ void Image::SetBackingScale(u32 scale) {
         new_backing->num_samples = num_samples;
         new_backing->scale = scale;
         new_backing->image = UniqueImage{instance->GetDevice(), instance->GetAllocator()};
-        new_backing->image.Create(new_image_ci);
+        const bool is_target = info.props.is_render_target || info.props.is_depth ||
+                               usage.render_target || usage.depth_target;
+        new_backing->image.Create(new_image_ci, instance->IsMemoryPrioritySupported(),
+                                  is_target ? 1.0f : 0.5f);
 
         Vulkan::SetObjectName(instance->GetDevice(), new_backing->image.image,
                               "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (x{} backing)",
