@@ -42,7 +42,7 @@ bool Enabled();
 /// TransferSrcOptimal layout, at the render size, and the frame's jitter in render pixels.
 void Capture(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer cmdbuf,
              const Fsr4Aa::Input& depth, const Fsr4Aa::Input& motion, float jitter_x,
-             float jitter_y);
+             float jitter_y, bool reset = false);
 
 /// This flip's share of the captures (the presenter, when it prepares the flip, on the GPU
 /// thread in stream order): whether a capture arrived since the last flip, and its jitter. Taken
@@ -52,6 +52,7 @@ void Capture(const Instance& instance, Scheduler& scheduler, vk::CommandBuffer c
 struct Ticket {
     bool captured = false;
     float jitter_x = 0.0f, jitter_y = 0.0f;
+    bool reset = false;
 };
 Ticket TakeCapture();
 

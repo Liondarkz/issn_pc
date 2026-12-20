@@ -24,4 +24,6 @@ inline float ClampBand(float v) { return Clamp(v, 1.0f, 1.0e6f, 400.0f); }
 inline float ClampMipLodBias(float v) { return Clamp(v, -3.0f, 3.0f, 0.0f); }
 /// Field of view factor (src/fov_hook.h): 1 the game's angle.
 inline float ClampFov(float v) { return Clamp(v, 0.75f, 1.6f, 1.0f); }
+/// issn: live clip planes, vertical FOV (rad), and view-space scale (m/unit) for FSR 3.1 FG.
+bool CameraForFrameGen(float& near_plane, float& far_plane, float& vfov_rad, float& to_meters);
 } // namespace IssnView
