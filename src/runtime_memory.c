@@ -113,6 +113,7 @@ static int pool_fd=-1;
 static unsigned char *backing_base; /* second view of the pool: host writes bypass guest/GPU page protection */
 #define FLEX_SPAN (UINT64_C(1024) * 1024 * 1024)
 static uint64_t flex_bitmap[FLEX_SPAN/PAGE/64];
+static uint64_t flex_committed_bytes; /* flexible backing committed on demand (Windows) */
 /* GPU hooks (issngpu): notified outside the lock, in order, after each operation. */
 typedef void (*GpuRange)(uintptr_t address, uint64_t size);
 static GpuRange hook_map, hook_unmap, hook_invalidate;
@@ -277,6 +278,17 @@ static void host_discard(uint64_t phys, uint64_t size) { memset(backing_base+phy
  * allocation: created at boot (as in his port), its view took the low window the hook stubs need
  * within rel32 of the image, and mouse aim, draw distance and the red-zone guard were refused
  * (tester log 10-27). */
+/* issn: flexible memory committed on demand (from HayatoG/iss_pc PR #964, TLG_FLEX_COMMIT_ON_DEMAND):
+ * a SEC_COMMIT section charges its whole size to the system commit at creation. With
+ * ISSN_FLEX_COMMIT_ON_DEMAND (default on; =0 restores SEC_COMMIT) the section is SEC_RESERVE,
+ * direct memory is committed in full right away as before, and flexible pages are committed
+ * through the backing view when the guest maps them (flex_commit), before any view of them
+ * exists. 1 GiB less system commit; the guest keeps its full flexible capacity. */
+static int flex_on_demand(void) {
+    static int on=-1;
+    if (on<0) { const char *e=getenv("ISSN_FLEX_COMMIT_ON_DEMAND"); on=!(e && e[0]=='0'); }
+    return on;
+}
 static int pool(void) {
     static int failed;
     if (backing_base) return 0;
@@ -286,7 +298,8 @@ static int pool(void) {
     DWORD error=0;
     for (int attempt=0; attempt<6; ++attempt) {
         if (attempt) Sleep(1000);
-        section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,SEC_COMMIT,bytes,NULL,NULL,0);
+        section=CreateFileMapping2(INVALID_HANDLE_VALUE,NULL,FILE_MAP_ALL_ACCESS,PAGE_EXECUTE_READWRITE,
+                                   flex_on_demand() ? SEC_RESERVE : SEC_COMMIT,bytes,NULL,NULL,0);
         if (section) break;
         error=GetLastError();
         if (error!=ERROR_NO_SYSTEM_RESOURCES && error!=ERROR_COMMITMENT_LIMIT) break;
@@ -304,7 +317,46 @@ static int pool(void) {
         return -1;
     }
     backing_base=MapViewOfFile3(section,GetCurrentProcess(),NULL,0,bytes,0,PAGE_READWRITE,NULL,0);
-    return backing_base ? 0 : -1;
+    if (!backing_base) return -1;
+    if (flex_on_demand()) {
+        void *committed=NULL;
+        for (int attempt=0; attempt<6 && !committed; ++attempt) {
+            if (attempt) Sleep(1000);
+            committed=VirtualAlloc(backing_base,POOL_SIZE,MEM_COMMIT,PAGE_READWRITE);
+        }
+        if (!committed) {
+            fprintf(stderr,"Runtime: cannot commit %" PRIu64 " MiB of guest memory (error %lu); is the page file large enough?\n",
+                    (uint64_t)(POOL_SIZE>>20),GetLastError());
+            UnmapViewOfFile(backing_base); backing_base=NULL; CloseHandle(section); section=NULL;
+            failed=1;
+            return -1;
+        }
+    }
+    fprintf(stderr,"Runtime: guest memory %" PRIu64 " MiB direct (committed), %" PRIu64 " MiB flexible (%s)\n",
+            (uint64_t)(POOL_SIZE>>20),(uint64_t)(FLEX_SPAN>>20),flex_on_demand() ? "committed on demand" : "committed");
+    return 0;
+}
+/* Flexible pages whose backing is committed (on-demand mode). Never decommitted: a pagefile-backed
+ * section's committed pages cannot be decommitted through a view, so a freed page stays committed
+ * (zeroed by host_discard) and is reused. */
+static uint64_t flex_committed[FLEX_SPAN/PAGE/64];
+/* Commits the backing of flexible pages [phys,phys+size) not committed yet; 0 on success. */
+static int flex_commit(uint64_t phys, uint64_t size) {
+    if (!flex_on_demand()) return 0;
+    const uint64_t first=(phys-POOL_SIZE)/PAGE, end=first+size/PAGE;
+    for (uint64_t p=first; p<end;) {
+        if ((flex_committed[p/64]>>(p%64))&1) { ++p; continue; }
+        uint64_t q=p;
+        while (q<end && !((flex_committed[q/64]>>(q%64))&1)) ++q;
+        if (!VirtualAlloc(backing_base+POOL_SIZE+p*PAGE,(q-p)*PAGE,MEM_COMMIT,PAGE_READWRITE)) {
+            fprintf(stderr,"Runtime: cannot commit %" PRIu64 " KiB of flexible memory (error %lu)\n",((q-p)*PAGE)>>10,GetLastError());
+            return -1;
+        }
+        for (uint64_t k=p; k<q; ++k) flex_committed[k/64]|=UINT64_C(1)<<(k%64);
+        flex_committed_bytes+=(q-p)*PAGE;
+        p=q;
+    }
+    return 0;
 }
 #else
 /* Direct memory occupies [0,POOL_SIZE) of the memfd, flexible memory [POOL_SIZE,+FLEX_SPAN). */
@@ -317,6 +369,8 @@ static int pool(void) {
     backing_base=view;
     return 0;
 }
+/* The memfd is sparse: pages get storage when first touched. */
+static int flex_commit(uint64_t phys, uint64_t size) { (void)phys; (void)size; return 0; }
 void runtime_memory_reserve(void) {}
 static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
     void *mapped = !reserved
@@ -597,6 +651,9 @@ static int32_t map_flexible_locked(void **inout, uint64_t size, int prot, int fl
     if (flexible_bytes+size>FLEXIBLE_SIZE || pool()) return NO_MEMORY;
     uint64_t phys=flex_alloc(size);
     if (phys==UINT64_MAX) return NO_MEMORY;
+    /* Backing committed before any view of these pages exists. On failure the pages are only
+     * marked free again: no view exists and host_discard would touch uncommitted pages. */
+    if (flex_commit(phys,size)) { flex_set((phys-POOL_SIZE)/PAGE,size/PAGE,0); return NO_MEMORY; }
     int32_t result=place(inout,size,prot,flags,PAGE,KIND_FLEXIBLE,0,phys);
     if (result) flex_free(phys,size); else ++flexible_maps;
     return result;
@@ -958,5 +1015,6 @@ void runtime_memory_report(void) {
            allocations, maps, live_bytes, POOL_SIZE);
     printf("Runtime: flexible maps=%zu, in use=%" PRIu64 ", protects=%zu, queries=%zu, regions=%zu\n",
            flexible_maps, flexible_bytes, protects, queries, vma_count);
+    printf("Runtime: flexible backing committed=%" PRIu64 " bytes\n", flex_committed_bytes);
 }
 
