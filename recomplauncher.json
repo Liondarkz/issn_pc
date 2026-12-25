@@ -10,28 +10,20 @@
   },
   "start": {
     "program": ["inFAMOUS Second Son.exe", "issn-x86_64.AppImage"],
-    "args": ["--play", "--game", "{game}"]
+    "args": ["--play", "--game", "{game}"],
+    "opens": "game"
   },
   "config": [
     {
       "id": "main",
       "format": "ini",
-      "file": [
-        { "path": "{local}/issn/issn.ini", "if": "{local}/issn/issn.ini" },
-        { "path": "{install}/issn.ini" }
-      ]
+      "file": [{ "path": "{data}/issn.ini" }]
     }
   ],
-  "saves": ["{install}/user/savedata", "{local}/issn/user/savedata"],
+  "saves": ["{data}/user/savedata"],
   "folders": {
-    "saves": [
-      { "path": "{local}/issn/user/savedata", "if": "{local}/issn/user/savedata" },
-      { "path": "{install}/user/savedata" }
-    ],
-    "logs": [
-      { "path": "{local}/issn/user", "if": "{local}/issn/user" },
-      { "path": "{install}/user" }
-    ]
+    "saves": [{ "path": "{data}/user/savedata" }],
+    "logs": [{ "path": "{data}/user" }]
   },
   "settings": [
     {
@@ -81,5 +73,34 @@
   ],
   "actions": [
     { "id": "saves", "label": "Saves", "help": "Your saves. The port also keeps backups next to them.", "open": "saves" }
-  ]
+  ],
+  "system": {
+    "windows": {
+      "version": "10.0.18362",
+      "graphics": { "vulkan": "1.3" },
+      "minimum": {
+        "os": "Windows 10 1903+ / 11 64-bit",
+        "cpu": "Intel Core 4th gen (i5-4xxx) / AMD Ryzen 1000 / FX-8300",
+        "gpu": "GeForce GTX 1060 6 GB / Radeon RX 580 8 GB",
+        "ram": "12 GB",
+        "vram": "6 GB"
+      },
+      "recommended": {
+        "cpu": "Intel Core i5 8th gen / Ryzen 5 1600",
+        "gpu": "GTX 1070 / RTX 2060 / RX 6600",
+        "ram": "16 GB",
+        "vram": "8 GB"
+      }
+    },
+    "linux": {
+      "glibc": "2.38",
+      "graphics": { "vulkan": "1.3" },
+      "minimum": {
+        "os": "A 64-bit Linux desktop with glibc 2.38 or newer, X11 or Wayland (XWayland)",
+        "cpu": "A 64-bit processor with AVX",
+        "gpu": "A graphics card with Vulkan 1.3 and a recent driver: Mesa RADV for AMD (Mesa 24 or newer for FSR 4), the proprietary driver for NVIDIA"
+      }
+    },
+    "notes": "Minimum (1080p, about 30-45 FPS); Recommended (1080p, 60 FPS). 1440p: 16 GB RAM; 4K: 32 GB RAM (the game reserves more memory at higher resolutions). The CPU needs AVX (Intel 2nd gen / AMD FX or newer). Minimum and recommended are the launcher's estimates (Graphics > Your PC)."
+  }
 }

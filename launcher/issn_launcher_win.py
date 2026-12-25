@@ -46,9 +46,17 @@ import steam_shortcut  # noqa: E402  (scripts/)
 import trophies  # noqa: E402  (scripts/)
 from patches import game_profile, game_sfo  # noqa: E402  (scripts/)
 from prepare import load_sfo  # noqa: E402  (scripts/)
+# issn 12-03: started by RecompLauncher, saves, issn.ini, logs and caches go in its data folder
+# (RECOMPLAUNCHER_DATA), for run.py too; an ISSN_DATA_DIR set by hand still wins.
+if os.environ.get('RECOMPLAUNCHER_DATA') and not os.environ.get('ISSN_DATA_DIR'):
+    os.environ['ISSN_DATA_DIR'] = os.environ['RECOMPLAUNCHER_DATA']
 DATA_DIR = Path(os.environ.get('ISSN_DATA_DIR', PORT_DIR))
 CONFIG_DIR = (Path(os.environ.get('APPDATA', Path.home())) if WINDOWS else
               Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')) / 'issn-launcher'
+# issn 12-03: the launcher window's own files (settings.json, fonts, web view) go there too under
+# RecompLauncher, which opens the window with Skip Easy Setup: its settings start fresh there.
+if os.environ.get('RECOMPLAUNCHER_DATA'):
+    CONFIG_DIR = DATA_DIR
 CONFIG_FILE = CONFIG_DIR / 'settings.json'
 MOD_PRESETS = DATA_DIR / 'mods_presets.json'
 APP_NAME = 'inFAMOUS Second Son'
@@ -68,6 +76,14 @@ RELEASES_PAGE = f'https://github.com/{RELEASES_REPO}/releases'
 # The What's new page: the latest releases and their notes (the GitHub release text).
 RELEASES_LIST = f'https://api.github.com/repos/{RELEASES_REPO}/releases?per_page=8'
 UPDATES = bool(RELEASES_API)
+
+
+def recomplauncher():
+    """Started by RecompLauncher (RECOMPLAUNCHER=1), which installs every release itself: this
+    launcher then never checks on open and never installs one (the release page still opens)."""
+    return os.environ.get('RECOMPLAUNCHER') == '1'
+
+
 # issn: who makes the port and where to follow it (Advanced > About, and the Home page's corner).
 # AUTHOR_LINKS: (label, url); the social networks are added as the author gives them.
 # SUPPORT_LINKS: donation pages; the 'Support the project' row shows only when one is set.
@@ -1813,7 +1829,7 @@ class Launcher:
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(100, self.drain_output)
         root.after(500, self.watch_changes)
-        if WINDOWS and UPDATES and self.app.get('check_updates', True):
+        if WINDOWS and UPDATES and self.app.get('check_updates', True) and not recomplauncher():
             threading.Thread(target=self.check_update, daemon=True).start()
 
     def meta_dir(self):
@@ -2221,11 +2237,11 @@ class Launcher:
                                                                    pady=(self.px(8), 0))
             buttons = tk.Frame(box, bg=CARD)
             buttons.grid(row=3, column=1, sticky='w', pady=(self.px(10), 0))
-            if index == 0 and newer and release['zip'] and WINDOWS:
+            if index == 0 and newer and release['zip'] and WINDOWS and not recomplauncher():
                 ttk.Button(buttons, text=_('Update', 'Обновить'), style='Card.Accent.TButton',
                            command=lambda r=release: self.install_update(r['version'], r['zip'], r['page'])).pack(
                     side='left', padx=(0, 6))
-            elif not newer and not same and release['zip'] and WINDOWS:  # issn 11-12: go back to it
+            elif not newer and not same and release['zip'] and WINDOWS and not recomplauncher():  # issn 11-12: go back to it
                 ttk.Button(buttons, text=_('Go back to this version'), style='Card.TButton',
                            command=lambda r=release: self.install_update(r['version'], r['zip'], r['page'],
                                                                          older=True)).pack(side='left', padx=(0, 6))
@@ -4310,9 +4326,10 @@ class Launcher:
         tk.Frame(box, bg=NEON, width=self.px(4)).pack(side='left', fill='y')
         self.update_label = tk.Label(box, text=text, bg=CARD, fg=TEXT, font=(UI_FONT, 10, 'bold'), justify='left')
         self.update_label.pack(side='left', padx=self.px(14), pady=self.px(8))
-        self.update_button = ttk.Button(box, text=_('Update', 'Обновить'), style='Card.Accent.TButton',
-                                        command=lambda: self.install_update(version, url, page))
-        self.update_button.pack(side='right', padx=(0, self.px(14)), pady=self.px(6))
+        if not recomplauncher():  # RecompLauncher installs it
+            self.update_button = ttk.Button(box, text=_('Update', 'Обновить'), style='Card.Accent.TButton',
+                                            command=lambda: self.install_update(version, url, page))
+            self.update_button.pack(side='right', padx=(0, self.px(14)), pady=self.px(6))
         ttk.Button(box, text=_("What's new", 'Что нового'), style='Card.TButton', command=lambda: self.show('news')).pack(
             side='right', padx=(0, self.px(8)), pady=self.px(6))
         box.pack(fill='x')
@@ -4326,7 +4343,7 @@ class Launcher:
         if self.process:
             self.messagebox.showinfo(APP_NAME, _('Close the game before updating.', 'Закройте игру перед обновлением.'))
             return
-        if not FROZEN or not url:  # a source tree updates with git
+        if not FROZEN or not url or recomplauncher():  # a source tree updates with git
             open_url(page)
             return
         question = (downgrade_question(version) if older else _(

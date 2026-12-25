@@ -724,12 +724,12 @@ class Api:
                 newer = L.version_tuple(release['version']) > L.version_tuple(L.VERSION)
                 same = L.version_tuple(release['version']) == L.version_tuple(L.VERSION)
                 actions = []
-                if index == 0 and newer and release['zip'] and L.WINDOWS:
+                if index == 0 and newer and release['zip'] and L.WINDOWS and not L.recomplauncher():
                     actions.append(button('install_update', _('Update'), [release['version'], release['zip'],
                                                                            release['page']], primary=True,
                                           confirm=_('Install version {} now? The launcher closes, installs it and opens '
                                                     'again. Saves and settings are kept.').format(release['version'])))
-                elif not newer and not same and release['zip'] and L.WINDOWS:  # issn 11-12: go back to it
+                elif not newer and not same and release['zip'] and L.WINDOWS and not L.recomplauncher():  # issn 11-12: go back to it
                     actions.append(button('install_update', _('Go back to this version'),
                                           [release['version'], release['zip'], release['page']],
                                           confirm=L.downgrade_question(release['version'])))
@@ -1240,7 +1240,7 @@ class Api:
         _ = L._
         if self._process is not None:
             return {'alert': _('Close the game before updating.')}
-        if not L.FROZEN or not url:  # a source tree updates with git
+        if not L.FROZEN or not url or L.recomplauncher():  # a source tree updates with git
             L.open_url(page)
             return {}
         if 'update' in self._jobs:
